@@ -1,13 +1,11 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta
-      name="description"
-      content="An interactive demo of encrypted file sharing, recursive revocation, and auditable access control."
-    />
-    <title>VaultShare — Secure file sharing demo</title>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b2226">
+  <meta name="description" content="VaultShare: an encrypted file store in Go that assumes the server is hostile. Share a file, revoke a whole sharing chain, then attack the stored data yourself.">
+  <title>VaultShare · encrypted file sharing on an untrusted server</title>
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://aimee-rh.github.io/security-file-system/">
   <meta property="og:title" content="VaultShare — encrypted file sharing with recursive revocation">
@@ -18,182 +16,141 @@
   <meta property="og:image:alt" content="VaultShare card: an access graph where revoking Bob also revokes Charlie, with a short audit log.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://aimee-rh.github.io/security-file-system/og-card.jpg">
-    <link rel="stylesheet" href="./styles.css?v=readable-20261110" />
-  </head>
-  <body>
-    <div class="noise" aria-hidden="true"></div>
-    <header class="site-header">
-      <a class="brand" href="#top" aria-label="VaultShare home">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32" role="img">
-            <path d="M16 2.75 27 7.2v7.98c0 7.08-4.47 11.67-11 14.07C9.47 26.85 5 22.26 5 15.18V7.2L16 2.75Z" />
-            <path d="M11.2 15.8 14.35 19 21 12.25" />
-          </svg>
-        </span>
-        <span>VaultShare</span>
-      </a>
-      <nav aria-label="Primary navigation">
-        <a href="#demo">Live demo</a>
-        <a href="#architecture">Architecture</a>
-        <a href="https://github.com/aimee-RH/security-file-system" target="_blank" rel="noreferrer">GitHub ↗</a>
-      </nav>
-      <span class="system-status"><i></i> System ready</span>
-    </header>
+  <link rel="stylesheet" href="./styles.css?v=replay-2">
+  <script src="./app.js?v=replay-1" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="wordmark" href="#top"><span class="mark" aria-hidden="true">◆</span>VaultShare</a>
+    <span class="env">replay in your browser · the Go service isn’t running here</span>
+    <nav class="topnav" aria-label="Page sections">
+      <a href="#inside">How it works</a>
+      <a href="#attacks">Attacks tested</a>
+      <a href="https://github.com/aimee-RH/security-file-system" target="_blank" rel="noopener noreferrer">Source ↗</a>
+    </nav>
+  </header>
 
-    <main id="top">
-      <section class="hero">
-        <div class="eyebrow"><span>SECURITY-FIRST STORAGE</span><span>GO · AES-256 · RSA-4096</span></div>
-        <div class="hero-grid">
-          <div>
-            <h1>Your files.<br /><em>Your keys.</em><br />Your control.</h1>
-            <p class="hero-copy">
-              Encrypted file sharing built for an untrusted datastore. Share access, append safely,
-              and revoke an entire downstream sharing chain with full key rotation.
-            </p>
-            <div class="hero-actions">
-              <button class="button button-primary" data-scroll-demo>Run the live demo <span>→</span></button>
-              <a class="button button-secondary" href="#architecture">Explore the design</a>
-            </div>
+  <main id="top">
+    <p class="intro">
+      A file store in Go that treats the server as hostile: it can read, swap or replay anything it stores.
+      It started as UC Berkeley’s CS161 Project 2; I added a REST API, per-file locking for concurrent appends, rate limiting and audit logs.
+      <span class="muted">Step through sharing and revocation below, then try to break the stored data yourself.</span>
+    </p>
+
+    <div class="app">
+      <div class="app-head">
+        <ol class="stepper" id="stepper">
+          <li data-i="0"><span>1</span>Store a file</li>
+          <li data-i="1"><span>2</span>Share it</li>
+          <li data-i="2"><span>3</span>Revoke Bob</li>
+          <li data-i="3"><span>4</span>Attack it</li>
+        </ol>
+        <div class="head-actions">
+          <button class="btn ghost" id="reset" type="button">Reset</button>
+          <button class="btn primary" id="next" type="button">Store a file as Alice</button>
+        </div>
+      </div>
+
+      <div class="grid">
+        <section class="pane tree-pane" aria-label="Who has access">
+          <h2 class="pane-title">Who has access</h2>
+          <ul class="tree" id="tree">
+            <li class="who" data-u="alice"><span class="name">Alice</span><small>owner</small>
+              <ul>
+                <li class="who" data-u="bob"><span class="name">Bob</span><small></small>
+                  <ul><li class="who" data-u="charlie"><span class="name">Charlie</span><small></small></li></ul>
+                </li>
+                <li class="who" data-u="david"><span class="name">David</span><small></small></li>
+              </ul>
+            </li>
+          </ul>
+          <p class="note" id="tree-note">Nobody has the file yet.</p>
+        </section>
+
+        <section class="pane load-pane" aria-label="Load the file">
+          <h2 class="pane-title">Open <span class="mono">project-notes.txt</span> as…</h2>
+          <div class="as" id="as">
+            <button type="button" data-load="alice">Alice</button>
+            <button type="button" data-load="bob">Bob</button>
+            <button type="button" data-load="charlie">Charlie</button>
+            <button type="button" data-load="david">David</button>
           </div>
-          <div class="hero-visual" aria-label="Encrypted sharing illustration">
-            <div class="orbit orbit-large"></div>
-            <div class="orbit orbit-small"></div>
-            <div class="key-chip key-a">AES-256</div>
-            <div class="key-chip key-b">HMAC</div>
-            <div class="key-chip key-c">RSA</div>
-            <div class="vault">
-              <div class="vault-ring"></div>
-              <svg viewBox="0 0 80 80" aria-hidden="true">
-                <rect x="19" y="34" width="42" height="34" rx="8" />
-                <path d="M29 34V24c0-14.5 22-14.5 22 0v10" />
-                <circle cx="40" cy="50" r="4" />
-                <path d="M40 54v7" />
-              </svg>
-            </div>
-            <div class="packet packet-one">01001011</div>
-            <div class="packet packet-two">9f3a···e21c</div>
+          <div class="result" id="result" aria-live="polite"><p class="muted">Store the file first, then open it as anyone.</p></div>
+        </section>
+
+        <section class="pane store-pane" aria-label="What the server stores">
+          <h2 class="pane-title">What the server stores <span class="count" id="obj-count">0 objects</span></h2>
+          <div class="store-wrap">
+            <table class="store">
+              <thead><tr><th>Key</th><th>Object</th><th>Bytes the server sees</th></tr></thead>
+              <tbody id="store"></tbody>
+            </table>
           </div>
-        </div>
-        <div class="trust-strip" aria-label="Core guarantees">
-          <div><strong>100</strong><span>concurrent appends</span></div>
-          <div><strong>0</strong><span>lost chunks</span></div>
-          <div><strong>7</strong><span>secured API endpoints</span></div>
-          <div><strong>BFS</strong><span>recursive revocation</span></div>
-        </div>
-      </section>
-
-      <section class="demo-section" id="demo">
-        <div class="section-heading">
-          <div>
-            <p class="kicker">INTERACTIVE WALKTHROUGH</p>
-            <h2>Watch access control happen.</h2>
+          <div class="attacks" id="attack-box" hidden>
+            <p class="attacks-title">Be the attacker</p>
+            <button type="button" class="atk" data-attack="swap">Swap two chunks in storage</button>
+            <button type="button" class="atk" data-attack="oldkey">Bob decrypts with his old key</button>
+            <button type="button" class="atk" data-attack="replay">Bob replays his old invitation</button>
+            <button type="button" class="atk undo" data-attack="undo" hidden>Undo the swap</button>
           </div>
-          <p id="demo-intro-copy">
-            This guided scenario calls the real Go API. It creates three users, encrypts a file,
-            builds a downstream sharing chain, then revokes it.
-          </p>
+        </section>
+      </div>
+
+      <div class="log-wrap">
+        <div class="log-head">Requests and events <span class="count" id="log-count"></span></div>
+        <ol class="log" id="log"></ol>
+      </div>
+    </div>
+    <p class="fineprint">This page replays the flow with made-up keys and random bytes. The real system runs as a Go service — <code>go run ./cmd/cs161-server</code> serves the same walkthrough against the actual API.</p>
+
+    <section class="section" id="inside">
+      <h2>How it works</h2>
+      <div class="cols">
+        <div>
+          <h3>Storing and appending</h3>
+          <p>A file is a linked list of encrypted chunks. Metadata holds the head and tail, so an append writes one new chunk and moves the tail. It never downloads or rewrites the file.</p>
+          <p>Every chunk is encrypted with AES-256 and tagged with HMAC-SHA256 over <em>ciphertext + its own storage key</em>. Moving a valid chunk to another slot breaks the tag.</p>
+          <p>Concurrent appends to one file take a per-file lock and check the metadata version, retrying with backoff on conflict. In testing: <b>100 concurrent appends, 0 lost chunks</b>, no deadlocks under a 5-second timeout.</p>
         </div>
-
-        <div class="demo-shell">
-          <aside class="scenario-panel">
-            <div class="scenario-title">
-              <span>DEMO SCENARIO</span>
-              <button class="icon-button" id="reset-demo" title="Reset demo" aria-label="Reset demo">↻</button>
-            </div>
-            <ol class="steps" id="steps">
-              <li class="active" data-step="0"><span>01</span><div><strong>Initialize vault</strong><small>Create Alice, Bob & Charlie</small></div></li>
-              <li data-step="1"><span>02</span><div><strong>Store & append</strong><small>Write encrypted file chunks</small></div></li>
-              <li data-step="2"><span>03</span><div><strong>Share access</strong><small>Alice → Bob → Charlie</small></div></li>
-              <li data-step="3"><span>04</span><div><strong>Revoke branch</strong><small>Rotate keys recursively</small></div></li>
-              <li data-step="4"><span>05</span><div><strong>Inspect audit trail</strong><small>Verify every operation</small></div></li>
-            </ol>
-            <div class="scenario-note">
-              <span id="backend-mode-label">REAL API</span>
-              <p id="backend-mode-copy">Every step exercises the running Gin service and cryptographic core.</p>
-            </div>
-          </aside>
-
-          <div class="workspace">
-            <div class="workspace-toolbar">
-              <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
-              <span>vaultshare / project-notes.txt</span>
-              <span class="encrypted-pill">◆ ENCRYPTED</span>
-            </div>
-
-            <div class="workspace-grid">
-              <section class="file-card">
-                <div class="file-heading">
-                  <div class="file-icon">TXT</div>
-                  <div>
-                    <h3>project-notes.txt</h3>
-                    <p id="file-meta">Waiting to initialize demo</p>
-                  </div>
-                  <button class="mini-button" id="load-file" disabled>Load file</button>
-                </div>
-                <div class="content-preview" id="content-preview">
-                  <span class="line-number">01</span><span class="placeholder">Encrypted content will appear here.</span>
-                </div>
-                <div class="crypto-row">
-                  <span><i class="crypto-icon">◇</i>AES-256 encrypted</span>
-                  <span><i class="crypto-icon">#</i>HMAC verified</span>
-                  <span><i class="crypto-icon">↻</i>Version controlled</span>
-                </div>
-              </section>
-
-              <section class="access-card">
-                <div class="card-label"><span>ACCESS GRAPH</span><span id="access-count">0 ACTIVE</span></div>
-                <div class="access-graph" id="access-graph">
-                  <div class="person owner"><b>A</b><span>Alice<small>Owner</small></span></div>
-                  <div class="graph-line line-ab"></div>
-                  <div class="person bob muted"><b>B</b><span>Bob<small>No access</small></span></div>
-                  <div class="graph-line line-bc"></div>
-                  <div class="person charlie muted"><b>C</b><span>Charlie<small>No access</small></span></div>
-                </div>
-                <div class="rotation-status" id="rotation-status">
-                  <span class="status-symbol">◇</span>
-                  <div><strong>Keys protected</strong><small>Revocation rotates encryption material</small></div>
-                </div>
-              </section>
-
-              <section class="event-card">
-                <div class="card-label"><span>LIVE EVENT STREAM</span><span class="live-dot">LIVE</span></div>
-                <div class="event-log" id="event-log" aria-live="polite">
-                  <div class="empty-log">Run the first step to begin.</div>
-                </div>
-              </section>
-
-              <section class="action-card">
-                <p class="step-counter" id="step-counter">STEP 1 OF 5</p>
-                <h3 id="action-title">Initialize the secure vault</h3>
-                <p id="action-description">Create isolated identities for Alice, Bob, and Charlie, then issue scoped Bearer tokens.</p>
-                <button class="button button-primary full-width" id="run-step">Create demo users <span>→</span></button>
-                <p class="action-hint" id="action-hint">A unique suffix keeps each run isolated.</p>
-              </section>
-            </div>
-          </div>
+        <div>
+          <h3>Revoking access</h3>
+          <ol class="flow">
+            <li>Walk the sharing graph breadth-first from the revoked user to find everyone downstream.</li>
+            <li>Delete their file references.</li>
+            <li>Generate new file and metadata keys (encryption and HMAC).</li>
+            <li>Re-encrypt every chunk under new storage keys.</li>
+            <li>Point the users who keep access at the new metadata.</li>
+            <li>Delete the old objects.</li>
+          </ol>
+          <p class="muted">So a revoked user who kept old keys or copied old chunks still can’t read anything written afterwards.</p>
         </div>
-      </section>
+      </div>
+    </section>
 
-      <section class="architecture" id="architecture">
-        <div class="section-heading dark-heading">
-          <div><p class="kicker">UNDER THE HOOD</p><h2>Trust the cryptography,<br />not the datastore.</h2></div>
-          <p>The server assumes storage can be read, modified, replayed, or replaced. Confidentiality and integrity are enforced client-side.</p>
-        </div>
-        <div class="architecture-grid">
-          <article><span class="feature-number">01</span><div class="feature-icon">⌁</div><h3>Append-only chunks</h3><p>Encrypted linked chunks make append cost independent of total file size.</p><code>O(append) ≠ O(file)</code></article>
-          <article><span class="feature-number">02</span><div class="feature-icon">⑂</div><h3>Recursive revocation</h3><p>BFS finds every downstream recipient before rotating keys for retained users.</p><code>Alice → Bob → Charlie</code></article>
-          <article><span class="feature-number">03</span><div class="feature-icon">◎</div><h3>Tamper detection</h3><p>Every ciphertext is bound to its UUID and authenticated before decryption.</p><code>HMAC-SHA256 ✓</code></article>
-          <article><span class="feature-number">04</span><div class="feature-icon">⇄</div><h3>Concurrency safety</h3><p>Per-file locking and version checks prevent lost updates under contention.</p><code>100 appends · 0 lost</code></article>
-        </div>
-      </section>
-    </main>
+    <section class="section" id="attacks-section">
+      <h2 id="attacks">Attacks tested</h2>
+      <p>Six adversarial tests in <code>client/threat_model_test.go</code>, all passing.</p>
+      <div class="table-wrap">
+        <table class="tests">
+          <thead><tr><th>Attack</th><th>Defense</th><th>Test</th></tr></thead>
+          <tbody>
+            <tr><td>Revoked user loads the file</td><td>Their file reference is deleted</td><td class="mono">TestRevokedUserCannotLoadNewContent</td></tr>
+            <tr><td>Revoked user reuses old keys on new chunks</td><td>All keys regenerated on revoke</td><td class="mono">TestRevokedUserOldKeysFailOnNewChunks</td></tr>
+            <tr><td>Replay an invitation</td><td>Invitations are deleted on accept or revoke</td><td class="mono">TestReplayInvitation</td></tr>
+            <tr><td>Swap two chunks in storage</td><td>HMAC covers the chunk’s storage key</td><td class="mono">TestChunkSwapAttack</td></tr>
+            <tr><td>Copy a chunk from another file</td><td>Separate keys per file</td><td class="mono">TestConflatedChunkAttack</td></tr>
+            <tr><td>Roll metadata back to an old version</td><td><b>Partial.</b> Version numbers make it detectable; preventing it needs write-once storage</td><td class="mono">TestMetadataRollbackAttack</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <h3>Stack</h3>
+      <p class="muted">Go · Gin · Cobra CLI · AES-256 · HMAC-SHA256 · RSA-4096 · Argon2. REST layer with 7 endpoints, Bearer auth, token-bucket rate limiting and audit logging.</p>
+    </section>
+  </main>
 
-    <footer>
-      <a class="brand footer-brand" href="#top"><span class="brand-mark">◆</span><span>VaultShare</span></a>
-      <p>Security-first file storage & sharing system · Built by Ruihuan Gao</p>
-      <a href="https://github.com/aimee-RH/security-file-system" target="_blank" rel="noreferrer">View source on GitHub ↗</a>
-    </footer>
-    <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="./app.js"></script>
-  </body>
+  <footer class="foot">
+    <span>VaultShare · based on UC Berkeley CS161 Project 2</span>
+    <span><a href="https://aimee-rh.github.io/">Aimee Gao</a> · <a href="https://github.com/aimee-RH/security-file-system" target="_blank" rel="noopener noreferrer">GitHub ↗</a></span>
+  </footer>
+</body>
 </html>
