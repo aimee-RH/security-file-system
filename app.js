@@ -1,321 +1,241 @@
-const state = {
-  step: 0,
-  busy: false,
-  suffix: "",
-  users: {},
-  fileContent: "",
-  events: [],
-};
+// In-browser replay of the VaultShare flow. Keys, UUIDs and ciphertext are random
+// stand-ins; the behaviour follows client/ and client/threat_model_test.go.
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const wait = (ms) => new Promise((r) => setTimeout(r, reduceMotion ? 0 : ms));
+const hex = (n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, '0')).join('');
+const cap = (s) => s[0].toUpperCase() + s.slice(1);
 
-// GitHub Pages cannot run the Go service. On github.io the same guided flow uses
-// a deterministic in-browser adapter; local/server-hosted builds continue to
-// call the real Gin API.
-const IS_STATIC_DEMO = location.hostname.endsWith("github.io") || new URLSearchParams(location.search).has("static-demo");
-const staticStore = { invitations: 0, audit: [] };
-
-const steps = [
-  {
-    title: "Initialize the secure vault",
-    description: "Create isolated identities for Alice, Bob, and Charlie, then issue scoped Bearer tokens.",
-    button: "Create demo users",
-    hint: "A unique suffix keeps each run isolated.",
-    run: initializeUsers,
-  },
-  {
-    title: "Store and append encrypted data",
-    description: "Alice stores a file, then appends another chunk without downloading or rewriting the original content.",
-    button: "Encrypt & append file",
-    hint: "The append pipeline uses per-file locking and version validation.",
-    run: storeAndAppend,
-  },
-  {
-    title: "Build a downstream share chain",
-    description: "Alice shares with Bob. Bob accepts, then shares his access onward to Charlie.",
-    button: "Share Alice → Bob → Charlie",
-    hint: "Invitations contain protected access metadata—not plaintext keys.",
-    run: shareChain,
-  },
-  {
-    title: "Revoke Bob and every descendant",
-    description: "Alice revokes Bob. BFS discovers Charlie downstream and rotates encryption and integrity keys.",
-    button: "Revoke & rotate keys",
-    hint: "Alice retains access; Bob and Charlie can no longer decrypt future updates.",
-    run: revokeBranch,
-  },
-  {
-    title: "Verify the audit trail",
-    description: "Query the authenticated audit endpoint and review the operations performed in this demo session.",
-    button: "Load verified audit log",
-    hint: "Every API request carries an attributable identity and outcome.",
-    run: inspectAudit,
-  },
+const USERS = ['alice', 'bob', 'charlie', 'david'];
+const CHUNKS = [
+  ['Security review notes', '- Encrypt every chunk', '- Verify integrity before decrypting'],
+  ['- Rotate keys after revocation'],
 ];
+const NEXT = ['Store a file as Alice', 'Share it: Alice → Bob → Charlie, Alice → David', 'Revoke Bob', 'Now try the attacks →'];
 
-const $ = (selector) => document.querySelector(selector);
-const $$ = (selector) => [...document.querySelectorAll(selector)];
-
-async function api(path, options = {}, user = null) {
-  if (IS_STATIC_DEMO) return staticDemoAPI(path, options, user);
-  const headers = { ...(options.headers || {}) };
-  if (options.body) headers["Content-Type"] = "application/json";
-  if (user?.token) headers.Authorization = `Bearer ${user.token}`;
-  const response = await fetch(path, { ...options, headers });
-  const contentType = response.headers.get("content-type") || "";
-  const payload = contentType.includes("application/json") ? await response.json() : await response.text();
-  if (!response.ok) {
-    throw new Error(payload?.error || payload || `Request failed (${response.status})`);
-  }
-  return payload;
+let S;
+function fresh() {
+  return {step: 0, busy: false, objects: [], access: {}, revoked: new Set(), keyGen: 1,
+          chunkKeys: [], swapped: false, usedInvite: null, t0: performance.now(), logN: 0};
 }
 
-async function staticDemoAPI(path, options = {}, user = null) {
-  await new Promise((resolve) => setTimeout(resolve, 180));
-  const body = options.body ? JSON.parse(options.body) : {};
-  const route = path.split("?")[0];
-  const actor = user?.username || body.username || "system";
+/* ---------- storage table ---------- */
+function addObj(kind, label, opts = {}) {
+  const obj = {key: hex(4), kind, label, bytes: hex(opts.len || 14), state: 'fresh', ...opts};
+  S.objects.push(obj);
+  return obj;
+}
+function find(kind, label) { return S.objects.find((o) => o.kind === kind && o.label === label && o.state !== 'gone'); }
+function renderStore() {
+  const live = S.objects.filter((o) => o.state !== 'removed');
+  $('#store').replaceChildren(...live.map((o) => {
+    const tr = document.createElement('tr');
+    tr.className = o.state;
+    tr.innerHTML = `<td class="mono k">${o.key}…</td><td><span class="kind ${o.kind}">${o.kind}</span> ${o.label}</td><td class="mono b">${o.bytes}…</td>`;
+    return tr;
+  }));
+  if (!live.length) $('#store').innerHTML = '<tr class="none"><td colspan="3">Empty. Nothing stored yet.</td></tr>';
+  $('#obj-count').textContent = `${live.filter((o) => o.state !== 'gone').length} objects`;
+  setTimeout(() => S.objects.forEach((o) => { if (o.state === 'fresh' || o.state === 'touched') o.state = ''; }), 0);
+}
+function touch(obj) { obj.bytes = hex(14); obj.state = 'touched'; }
 
-  if (route === "/api/users/init") return { status: "ok", username: body.username };
-  if (route === "/api/auth/token") return { token: `demo-${body.username}`, subject: body.username };
-  if (route === "/api/files/load") return state.fileContent;
-  if (route === "/api/audit") {
-    const subject = new URL(path, location.origin).searchParams.get("subject");
-    const entries = subject ? staticStore.audit.filter((entry) => entry.Subject === subject) : staticStore.audit;
-    return { entries, count: entries.length };
-  }
-  if (route === "/api/share/invite") {
-    staticStore.invitations += 1;
-    staticStore.audit.push(demoAudit(actor, "POST", route));
-    return { invitation_id: `00000000-0000-4000-8000-${String(staticStore.invitations).padStart(12, "0")}` };
-  }
-
-  staticStore.audit.push(demoAudit(actor, options.method || "GET", route));
-  if (route === "/api/files/store") return { status: "ok", bytes: body.data?.length || 0 };
-  if (route === "/api/files/append") return { status: "ok", appended: body.data?.length || 0 };
-  if (route === "/api/share/accept") return { status: "ok", filename: body.filename };
-  if (route === "/api/share/revoke") return { status: "ok", revoked: body.recipient };
-  throw new Error(`Unsupported static demo route: ${route}`);
+/* ---------- log ---------- */
+function log(actor, text, result = '', cls = 'ok') {
+  const li = document.createElement('li');
+  const t = ((performance.now() - S.t0) / 1000).toFixed(2).padStart(6, ' ');
+  li.innerHTML = `<span class="t">+${t}s</span><span class="a a-${actor}">${actor}</span><span class="x"></span><span class="r ${cls}"></span>`;
+  li.querySelector('.x').textContent = text;
+  li.querySelector('.r').textContent = result;
+  $('#log').prepend(li);
+  S.logN += 1;
+  $('#log-count').textContent = `${S.logN}`;
 }
 
-function demoAudit(subject, method, path) {
-  return { Subject: subject, Method: method, Path: path, Result: "success" };
-}
-
-function credentials(user, extra = {}) {
-  return JSON.stringify({ username: user.username, password: user.password, ...extra });
-}
-
-function now() {
-  return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-}
-
-function addEvent(actor, message, error = false) {
-  state.events.unshift({ time: now(), actor, message, error });
-  const log = $("#event-log");
-  log.innerHTML = state.events
-    .slice(0, 16)
-    .map((event) => `<div class="event ${event.error ? "error" : ""}"><time>${event.time}</time><b>${escapeHTML(event.actor)}</b><span>${escapeHTML(event.message)}</span></div>`)
-    .join("");
-}
-
-function escapeHTML(value) {
-  return String(value)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#039;");
-}
-
-function toast(message, isError = false) {
-  const node = $("#toast");
-  node.textContent = message;
-  node.className = `toast show${isError ? " error" : ""}`;
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => { node.className = "toast"; }, 3200);
-}
-
-async function createUser(baseName) {
-  const username = `${baseName}-${state.suffix}`;
-  const password = `vault-${state.suffix}`;
-  await api("/api/users/init", { method: "POST", body: JSON.stringify({ username, password }) });
-  const session = await api("/api/auth/token", { method: "POST", body: JSON.stringify({ username, password }) });
-  state.users[baseName] = { username, password, token: session.token };
-  addEvent(baseName, "identity initialized + token issued");
-}
-
-async function initializeUsers() {
-  state.suffix = `${Date.now().toString(36).slice(-5)}${Math.random().toString(36).slice(2, 5)}`;
-  await createUser("alice");
-  await createUser("bob");
-  await createUser("charlie");
-  $("#file-meta").textContent = `Vault ${state.suffix} · owner alice`;
-  $("#access-count").textContent = "1 ACTIVE";
-  addEvent("system", "isolated demo vault ready");
-}
-
-async function storeAndAppend() {
-  const alice = state.users.alice;
-  const initial = "Security review notes\n- Encrypt every chunk\n- Verify integrity before decrypting";
-  const appended = "\n- Rotate keys after revocation";
-  await api("/api/files/store", { method: "POST", body: credentials(alice, { filename: "project-notes.txt", data: initial }) }, alice);
-  addEvent("alice", "stored encrypted file (3 lines)");
-  await api("/api/files/append", { method: "POST", body: credentials(alice, { filename: "project-notes.txt", data: appended }) }, alice);
-  addEvent("alice", "appended chunk with version check");
-  state.fileContent = initial + appended;
-  renderFile(state.fileContent);
-  $("#load-file").disabled = false;
-}
-
-async function invite(sender, senderFilename, recipient, recipientFilename) {
-  const result = await api("/api/share/invite", {
-    method: "POST",
-    body: credentials(sender, { filename: senderFilename, recipient: recipient.username }),
-  }, sender);
-  addEvent(sender.username.split("-")[0], `created invitation for ${recipient.username.split("-")[0]}`);
-  await api("/api/share/accept", {
-    method: "POST",
-    body: credentials(recipient, {
-      sender: sender.username,
-      invitation_id: result.invitation_id,
-      filename: recipientFilename,
-    }),
-  }, recipient);
-  addEvent(recipient.username.split("-")[0], `accepted shared file as ${recipientFilename}`);
-}
-
-async function shareChain() {
-  await invite(state.users.alice, "project-notes.txt", state.users.bob, "shared-notes.txt");
-  $(".person.bob").classList.remove("muted");
-  $(".line-ab").classList.add("active");
-  $("#access-count").textContent = "2 ACTIVE";
-  await invite(state.users.bob, "shared-notes.txt", state.users.charlie, "team-notes.txt");
-  $(".person.charlie").classList.remove("muted");
-  $(".line-bc").classList.add("active");
-  $("#access-count").textContent = "3 ACTIVE";
-}
-
-async function revokeBranch() {
-  const alice = state.users.alice;
-  await api("/api/share/revoke", {
-    method: "POST",
-    body: credentials(alice, { filename: "project-notes.txt", recipient: state.users.bob.username }),
-  }, alice);
-  addEvent("alice", "revoked Bob + downstream recipients");
-  addEvent("crypto", "rotated file encryption and HMAC keys");
-  [".person.bob", ".person.charlie"].forEach((selector) => {
-    const node = $(selector);
-    node.classList.add("revoked");
-    node.querySelector("small").textContent = "Revoked";
+/* ---------- tree ---------- */
+function renderTree() {
+  USERS.slice(1).forEach((u) => {
+    const node = $(`.who[data-u="${u}"]`);
+    const has = S.access[u];
+    const rev = S.revoked.has(u);
+    node.classList.toggle('on', Boolean(has));
+    node.classList.toggle('revoked', rev);
+    node.querySelector(':scope > small').textContent = rev ? 'revoked' : has ? `via ${has}` : '';
   });
-  [".line-ab", ".line-bc"].forEach((selector) => $(selector).classList.add("revoked"));
-  $("#access-count").textContent = "1 ACTIVE";
-  $("#rotation-status").innerHTML = '<span class="status-symbol">✓</span><div><strong>Keys rotated</strong><small>Downstream branch can no longer decrypt</small></div>';
+  $('.who[data-u="alice"]').classList.toggle('on', Boolean(S.access.alice));
+  const n = Object.values(S.access).filter(Boolean).length;
+  $('#tree-note').textContent = !n ? 'Nobody has the file yet.'
+    : S.revoked.size ? `${n} people can open it. Revoking Bob also cut off Charlie, who got the file through him. David keeps access.`
+    : n === 1 ? 'Only Alice can open it.' : `${n} people can open it.`;
 }
 
-async function inspectAudit() {
-  const alice = state.users.alice;
-  const result = await api(`/api/audit?subject=${encodeURIComponent(alice.username)}`, {}, alice);
-  const entries = result.entries || [];
-  entries.slice(-8).forEach((entry) => {
-    addEvent(entry.Subject?.split("-")[0] || "system", `${entry.Method || entry.Action} ${entry.Path} · ${entry.Result}`);
-  });
-  addEvent("audit", `${result.count} attributable Alice operations verified`);
-  toast(`Audit complete — ${result.count} Alice operations verified`);
-}
-
-async function loadFile() {
-  try {
-    const alice = state.users.alice;
-    const query = new URLSearchParams({ username: alice.username, password: alice.password, filename: "project-notes.txt" });
-    const content = await api(`/api/files/load?${query}`, {}, alice);
-    state.fileContent = content;
-    renderFile(content);
-    addEvent("alice", "loaded + authenticated encrypted chunks");
-    toast("File decrypted and integrity verified");
-  } catch (error) {
-    toast(error.message, true);
+/* ---------- steps ---------- */
+async function stepStore() {
+  for (const u of USERS) {
+    addObj('user', u, {len: 14});
+    log(u, 'POST /api/users/init → token issued', '200');
   }
+  renderStore();
+  await wait(350);
+  const meta = addObj('meta', 'project-notes.txt');
+  S.chunkKeys = [addObj('chunk', 'c1')];
+  addObj('ref', 'alice → file');
+  S.access.alice = 'owner';
+  log('alice', 'POST /api/files/store project-notes.txt', '200');
+  renderStore(); renderTree();
+  await wait(350);
+  S.chunkKeys.push(addObj('chunk', 'c2'));
+  touch(meta);
+  log('alice', 'POST /api/files/append · lock file, version 1 → 2', '200');
+  renderStore();
 }
 
-function renderFile(content) {
-  const lines = String(content).split("\n");
-  $("#content-preview").innerHTML = lines
-    .map((line, index) => `<span class="line-number">${String(index + 1).padStart(2, "0")}</span><span>${escapeHTML(line)}</span>`)
-    .join("");
+async function share(from, to) {
+  const inv = addObj('invite', `${from} → ${to}`, {len: 14});
+  log(from, `POST /api/share/invite → ${to} (RSA-encrypted for ${to})`, '200');
+  renderStore();
+  await wait(320);
+  inv.state = 'gone';
+  addObj('ref', `${to} → file`);
+  S.access[to] = from;
+  if (from === 'bob' && to === 'charlie') S.usedInvite = inv.key;
+  log(to, 'POST /api/share/accept · invitation deleted after use', '200');
+  renderStore(); renderTree();
+  await wait(320);
+  inv.state = 'removed';
 }
 
-function renderStep() {
-  const step = steps[state.step];
-  $("#step-counter").textContent = state.step < steps.length ? `STEP ${state.step + 1} OF ${steps.length}` : "DEMO COMPLETE";
-  $("#action-title").textContent = step?.title || "Security workflow complete";
-  $("#action-description").textContent = step?.description || "The file remains available to Alice while the revoked sharing branch no longer has access.";
-  $("#action-hint").textContent = step?.hint || "Reset the scenario to run it again with fresh identities.";
-  $("#run-step").innerHTML = step ? `${step.button} <span>→</span>` : "Run again <span>↻</span>";
-  $$("#steps li").forEach((node, index) => {
-    node.classList.toggle("complete", index < state.step);
-    node.classList.toggle("active", index === state.step);
-  });
+async function stepShare() {
+  await share('alice', 'bob');
+  await share('alice', 'david');
+  await share('bob', 'charlie');
+  renderStore();
 }
 
-async function runStep() {
-  if (state.busy) return;
-  if (state.step >= steps.length) {
-    resetDemo();
+async function stepRevoke() {
+  log('alice', 'POST /api/share/revoke bob', '200');
+  await wait(250);
+  for (const u of ['bob', 'charlie']) {
+    $(`.who[data-u="${u}"]`).classList.add('bfs');
+    await wait(260);
+  }
+  log('server', 'BFS from bob → {bob, charlie}', '2 found', 'info');
+  await wait(300);
+  const old = S.objects.filter((o) => ['meta', 'chunk'].includes(o.kind) && o.state !== 'gone');
+  old.forEach((o) => { o.state = 'gone'; });
+  ['bob', 'charlie'].forEach((u) => { find('ref', `${u} → file`).state = 'gone'; S.access[u] = null; S.revoked.add(u); });
+  S.keyGen = 2;
+  log('server', 'new fileEncKey, fileHMACKey and metadata keys', 'gen 2', 'info');
+  addObj('meta', 'project-notes.txt');
+  S.chunkKeys = [addObj('chunk', 'c1'), addObj('chunk', 'c2')];
+  ['alice', 'david'].forEach((u) => touch(find('ref', `${u} → file`)));
+  log('server', 're-encrypt 2 chunks under new storage keys; re-point alice, david', 'done', 'info');
+  $$('.who.bfs').forEach((n) => n.classList.remove('bfs'));
+  renderStore(); renderTree();
+  await wait(700);
+  old.forEach((o) => { o.state = 'removed'; });
+  S.objects.filter((o) => o.kind === 'ref' && o.state === 'gone').forEach((o) => { o.state = 'removed'; });
+  log('server', 'delete old metadata, old chunks and 2 file references', '5 deleted', 'info');
+  renderStore();
+}
+
+/* ---------- loading ---------- */
+function showResult(html) { $('#result').innerHTML = html; }
+function loadAs(u) {
+  if (!S.access.alice) { showResult('<p class="muted">There is no file yet. Store it first.</p>'); return; }
+  if (!S.access[u]) {
+    log(u, 'GET /api/files/load project-notes.txt', 'denied', 'bad');
+    const why = S.revoked.has(u)
+      ? `${cap(u)}’s file reference was deleted when Alice revoked ${u === 'bob' ? 'him' : 'Bob, because Charlie got the file through Bob'}.`
+      : `Nobody has shared the file with ${cap(u)} yet.`;
+    showResult(`<p class="status bad">Denied · ${cap(u)} has no reference to this file</p><p>${why}</p>`);
     return;
   }
-  state.busy = true;
-  const button = $("#run-step");
-  button.disabled = true;
-  const oldHTML = button.innerHTML;
-  button.textContent = "Working securely…";
-  try {
-    await steps[state.step].run();
-    state.step += 1;
-    renderStep();
-    toast("Step completed successfully");
-  } catch (error) {
-    console.error(error);
-    addEvent("error", error.message, true);
-    toast(error.message, true);
-    button.innerHTML = oldHTML;
-  } finally {
-    state.busy = false;
-    button.disabled = false;
+  if (S.swapped) {
+    log(u, 'GET /api/files/load project-notes.txt', 'integrity error', 'bad');
+    showResult(`<p class="status bad">Integrity error · HMAC mismatch on chunk ${S.chunkKeys[0].key}…</p>
+      <p>The bytes at that key are a valid chunk, just not the one that belongs there. Each chunk’s HMAC covers its own storage key, so the swap is caught before anything is decrypted.</p>
+      <p class="test">TestChunkSwapAttack</p>`);
+    return;
+  }
+  log(u, 'GET /api/files/load project-notes.txt', `${CHUNKS.length} chunks ok`);
+  const lines = CHUNKS.flatMap((c, i) => c.map((line, j) => `<div class="line"><span class="ln">${j === 0 ? `c${i + 1}` : ''}</span><span>${line.replace(/</g, '&lt;')}</span></div>`)).join('');
+  showResult(`<p class="status ok">Opened as ${cap(u)} · HMAC checked on each chunk · keys gen ${S.keyGen}</p><div class="file">${lines}</div>`);
+}
+
+/* ---------- attacks ---------- */
+async function attack(kind) {
+  if (kind === 'swap' && !S.swapped) {
+    const [a, b] = S.chunkKeys;
+    [a.bytes, b.bytes] = [b.bytes, a.bytes];
+    a.state = b.state = 'bad';
+    S.swapped = true;
+    log('attacker', `swap the bytes stored at ${a.key}… and ${b.key}…`, 'tampered', 'bad');
+    renderStore();
+    $('[data-attack="undo"]').hidden = false;
+    $('[data-attack="swap"]').disabled = true;
+    await wait(250);
+    loadAs('alice');
+  } else if (kind === 'undo' && S.swapped) {
+    const [a, b] = S.chunkKeys;
+    [a.bytes, b.bytes] = [b.bytes, a.bytes];
+    a.state = b.state = '';
+    S.swapped = false;
+    log('attacker', 'put the chunks back', 'restored', 'info');
+    renderStore();
+    $('[data-attack="undo"]').hidden = true;
+    $('[data-attack="swap"]').disabled = false;
+    loadAs('alice');
+  } else if (kind === 'oldkey') {
+    log('bob', `decrypt chunk ${S.chunkKeys[0].key}… with his gen-1 file keys`, 'HMAC mismatch', 'bad');
+    showResult(`<p class="status bad">Bob’s old keys don’t work · HMAC mismatch</p>
+      <p>Bob saved the gen-1 file keys before he was revoked. Revocation generated new keys and re-encrypted every chunk, so the old keys can’t verify or decrypt anything stored now.</p>
+      <p class="test">TestRevokedUserOldKeysFailOnNewChunks</p>`);
+  } else if (kind === 'replay') {
+    log('bob', `POST /api/share/accept ${S.usedInvite || hex(4)}… (Charlie’s used invitation)`, 'missing or revoked', 'bad');
+    showResult(`<p class="status bad">Replay rejected · invitation missing or revoked</p>
+      <p>An invitation is deleted from storage once it’s accepted, or when the sender revokes it. There’s nothing left to replay.</p>
+      <p class="test">TestReplayInvitation</p>`);
   }
 }
 
-function resetDemo() {
-  state.step = 0;
-  state.busy = false;
-  state.suffix = "";
-  state.users = {};
-  state.fileContent = "";
-  state.events = [];
-  staticStore.invitations = 0;
-  staticStore.audit = [];
-  $("#event-log").innerHTML = '<div class="empty-log">Run the first step to begin.</div>';
-  $("#content-preview").innerHTML = '<span class="line-number">01</span><span class="placeholder">Encrypted content will appear here.</span>';
-  $("#file-meta").textContent = "Waiting to initialize demo";
-  $("#load-file").disabled = true;
-  $("#access-count").textContent = "0 ACTIVE";
-  $$(".person:not(.owner)").forEach((node) => {
-    node.classList.add("muted");
-    node.classList.remove("revoked");
-    node.querySelector("small").textContent = "No access";
+/* ---------- controls ---------- */
+function renderControls() {
+  $$('#stepper li').forEach((li, i) => {
+    li.classList.toggle('done', i < S.step);
+    li.classList.toggle('now', i === S.step);
   });
-  $$(".graph-line").forEach((node) => node.classList.remove("active", "revoked"));
-  $("#rotation-status").innerHTML = '<span class="status-symbol">◇</span><div><strong>Keys protected</strong><small>Revocation rotates encryption material</small></div>';
-  renderStep();
+  const next = $('#next');
+  next.textContent = NEXT[S.step];
+  next.disabled = S.busy;
+  $('#attack-box').hidden = S.step < 3;
 }
 
-$("#run-step").addEventListener("click", runStep);
-$("#reset-demo").addEventListener("click", resetDemo);
-$("#load-file").addEventListener("click", loadFile);
-$$('[data-scroll-demo]').forEach((button) => button.addEventListener("click", () => $("#demo").scrollIntoView({ behavior: "smooth" })));
-if (IS_STATIC_DEMO) {
-  $("#backend-mode-label").textContent = "PORTFOLIO DEMO";
-  $("#backend-mode-copy").textContent = "GitHub Pages runs this walkthrough in-browser. Clone the repository to exercise the real Gin API and cryptographic core.";
-  $("#demo-intro-copy").textContent = "This interactive portfolio simulation creates three users, encrypts a file, builds a downstream sharing chain, then demonstrates recursive revocation.";
-  $(".system-status").innerHTML = "<i></i> Demo ready";
+async function runNext() {
+  if (S.busy) return;
+  if (S.step === 3) { $('#attack-box').scrollIntoView({behavior: reduceMotion ? 'auto' : 'smooth', block: 'nearest'}); $('[data-attack="swap"]').focus(); return; }
+  S.busy = true; renderControls();
+  $('#next').textContent = 'Working…';
+  await [stepStore, stepShare, stepRevoke][S.step]();
+  S.step += 1;
+  S.busy = false;
+  renderControls();
 }
-renderStep();
+
+function reset() {
+  S = fresh();
+  $('#log').replaceChildren();
+  $('#log-count').textContent = '';
+  $$('.who').forEach((n) => n.classList.remove('on', 'revoked', 'bfs'));
+  $$('[data-attack]').forEach((b) => { b.disabled = false; });
+  $('[data-attack="undo"]').hidden = true;
+  showResult('<p class="muted">Store the file first, then open it as anyone.</p>');
+  renderStore(); renderTree(); renderControls();
+}
+
+$('#next').addEventListener('click', runNext);
+$('#reset').addEventListener('click', reset);
+$('#as').addEventListener('click', (e) => { const b = e.target.closest('[data-load]'); if (b && !S.busy) loadAs(b.dataset.load); });
+$('#attack-box').addEventListener('click', (e) => { const b = e.target.closest('[data-attack]'); if (b && !S.busy) attack(b.dataset.attack); });
+reset();
